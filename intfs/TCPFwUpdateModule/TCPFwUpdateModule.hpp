@@ -1,41 +1,33 @@
-/*
- * Copyright (C) 2024 CNPEM (cnpem.br)
- * Author: Guilherme Ricioli <guilherme.ricioli@lnls.br>
- */
+#ifndef TCP_FW_UPDATE_MODULE_HPP
+#define TCP_FW_UPDATE_MODULE_HPP
 
-#ifndef TCPFWUPDATEMODULE_HPP_
-#define TCPFWUPDATEMODULE_HPP_
-
+#include "mbed.h"
 #include "EthernetInterface.h"
-
+#include "BlockDevice.h"
 #include "Module.hpp"
 
-/* TCPFwUpdateModule is a class providing mechanisms for updating the bootloader
-   or the application remotely.
- */
-class TCPFwUpdateModule :
-  public Module {
-    public:
-        TCPFwUpdateModule(
-            EthernetInterface *p_net, uint16_t port, int timeout,
-            const char terminator, const uint8_t max_cmd_len,
-            /* Module params */
-            osPriority priority, uint32_t stack_size, unsigned char *stack_mem,
-            const char *name);
-        virtual ~TCPFwUpdateModule();
+class TCPFwUpdateModule : public Module {
+public:
+    TCPFwUpdateModule(
+        EthernetInterface *p_net, uint16_t port, int timeout,
+        const char terminator, const uint8_t max_cmd_len,
+        osPriority priority, uint32_t stack_size, unsigned char *stack_mem,
+        const char *name);
+    ~TCPFwUpdateModule();
 
-    private:
-        EthernetInterface *_p_net;
-        uint16_t _port;
-        int _timeout;
-        const char _terminator;
-        const uint8_t _max_cmd_len;
-        mbed::FlashIAP *_p_flash_iap;
-        uint32_t _page_size;
-        uint8_t *_p_page_buff;
-        uint32_t _max_img_size;
+private:
+    void _task() override;
 
-        virtual void _task();
-  };
+    EthernetInterface *_p_net;
+    uint16_t _port;
+    int _timeout;
+    const char _terminator;
+    const uint8_t _max_cmd_len;
 
-#endif /* TCPFWUPDATEMODULE_HPP_ */
+    mbed::BlockDevice *_p_bd;
+    uint32_t _prog_size;
+    uint8_t *_p_page_buff;
+    uint32_t _max_img_size;
+};
+
+#endif /* TCP_FW_UPDATE_MODULE_HPP */

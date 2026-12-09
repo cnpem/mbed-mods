@@ -1,48 +1,42 @@
-/*
- * Copyright (C) 2024 CNPEM (cnpem.br)
- * Author: Guilherme Ricioli <guilherme.ricioli@lnls.br>
- */
-
 #include "TCPFwUpdateModule.hpp"
 
-#include "newboot.h"
+#include "bootutil/bootutil.h"
 
 #define TIME_UNTIL_RESET_FW_UPDATE  5s
 
-const uint32_t *p_fw_update_flash_start = &__FWUpdateFlash_start;
-const uint32_t *p_fw_update_flash_end   = &__FWUpdateFlash_end;
+/* Defined in bootloader/secondary_bd.cpp */
+mbed::BlockDevice *get_secondary_bd(void);
 
-const fw_info_t *p_fw_info = &__FWInfo_addr;
+enum fw_type_t {
+    FW_UPDATE_APP  = 1,
+    FW_UPDATE_BOOT = 2
+};
 
-static uint32_t compute_checksum(const uint8_t * const p, uint32_t size) {
+struct fw_info_t {
+    uint8_t  fw_type;
+    uint8_t  version[3];
+    uint32_t size;
+    uint32_t checksum;
+};
+
+static uint32_t compute_bd_checksum(mbed::BlockDevice *bd, uint32_t size,
+                                    uint8_t *buff, uint32_t buff_size) {
     uint32_t checksum = 0;
-    for(const uint8_t *q = p; q != p + size; q++) {
-        checksum += *q;
+    uint32_t offset = 0;
+
+    while (offset < size) {
+        uint32_t read_len = (size - offset < buff_size) ?
+                            (size - offset) : buff_size;
+        int status = bd->read(buff, offset, read_len);
+        assert(status == 0);
+
+        for (uint32_t i = 0; i < read_len; i++) {
+            checksum += buff[i];
+        }
+        offset += read_len;
     }
 
     return checksum;
-}
-
-/* Function that returns the associated flash sector base address of a given
-   address in flash address space.
-
-   Designed for LPC1768.
-*/
-uint32_t get_flash_sector_base_addr(const uint32_t addr) {
-    uint32_t base_addr;
-
-    assert(addr < 0x80000);
-
-    /* 4kB blocks (16x) */
-    if(addr < 0x10000) {
-        base_addr = addr - (addr % 0x1000);
-    /* 32kB blocks (14x) */
-    } else {
-        /* 0x10000 is aligned with 0x8000 blocks */
-        base_addr = addr - (addr % 0x8000);
-    }
-
-    return base_addr;
 }
 
 TCPFwUpdateModule::TCPFwUpdateModule(
@@ -52,41 +46,36 @@ TCPFwUpdateModule::TCPFwUpdateModule(
     osPriority priority, uint32_t stack_size, unsigned char *stack_mem,
     const char *name)
     : Module(priority, stack_size, stack_mem, name), _p_net(p_net), _port(port),
-        _timeout(timeout),_terminator(terminator),
-        _max_cmd_len(max_cmd_len) {
-            int status;
-
-            _p_flash_iap = new mbed::FlashIAP();
-            assert(_p_flash_iap != NULL);
-
-            status = _p_flash_iap->init();
-            assert(status == 0);
-
-            _page_size = _p_flash_iap->get_page_size();
-            /* In the validation step, it's assumed that a page can hold the
-               fw_info_t header entirely
-            */
-            assert(_page_size - FW_INFO_SIZE > 0);
-            _p_page_buff = new uint8_t [_page_size];
-            assert(_p_page_buff != NULL);
-
-            _max_img_size = (uint32_t)(p_fw_update_flash_end) + 1 -
-                (uint32_t)(p_fw_update_flash_start);
-            /* Flash writing granularity is _page_size. To ease things, the last
-               page of the firmware update region is reserved for the fw_info_t
-               header.
-            */
-            _max_img_size -= _page_size;
-        }
-
-TCPFwUpdateModule::~TCPFwUpdateModule() {
+      _timeout(timeout), _terminator(terminator),
+      _max_cmd_len(max_cmd_len) {
     int status;
 
-    status = _p_flash_iap->deinit();
+    _p_bd = get_secondary_bd();
+    assert(_p_bd != NULL);
+
+    status = _p_bd->init();
     assert(status == 0);
 
-    delete _p_flash_iap;
-    delete _p_page_buff;
+    /* Minimum write granularity: 32B on STM32H743, 256B on LPC1768 */
+    _prog_size = _p_bd->get_program_size();
+    assert(_prog_size > 0);
+
+    _p_page_buff = new uint8_t[_prog_size];
+    assert(_p_page_buff != NULL);
+
+    /* Reserve the last sector for the MCUboot swap trailer */s
+    bd_size_t slot_size = _p_bd->size();
+    bd_size_t last_sector_size = _p_bd->get_erase_size(slot_size - 1);
+    assert(slot_size > last_sector_size);
+
+    _max_img_size = (uint32_t)(slot_size - last_sector_size);
+}
+
+TCPFwUpdateModule::~TCPFwUpdateModule() {
+    int status = _p_bd->deinit();
+    assert(status == 0);
+
+    delete[] _p_page_buff;
 }
 
 void TCPFwUpdateModule::_task() {
@@ -99,21 +88,18 @@ void TCPFwUpdateModule::_task() {
     server.set_blocking(true);
 
     nsapi_status = server.open(_p_net);
-    debug("[TCPFwUpdateModule::_task] server.open rc: %d\n",
-        nsapi_status);
+    debug("[TCPFwUpdateModule::_task] server.open rc: %d\n", nsapi_status);
     assert(nsapi_status == NSAPI_ERROR_OK);
 
     nsapi_status = server.bind(_port);
-    debug("[TCPFwUpdateModule::_task] server.bind rc: %d\n",
-        nsapi_status);
+    debug("[TCPFwUpdateModule::_task] server.bind rc: %d\n", nsapi_status);
     assert(nsapi_status == NSAPI_ERROR_OK);
 
     nsapi_status = server.listen(1);
-    debug("[TCPFwUpdateModule::_task] server.listen rc: %d\n",
-        nsapi_status);
+    debug("[TCPFwUpdateModule::_task] server.listen rc: %d\n", nsapi_status);
     assert(nsapi_status == NSAPI_ERROR_OK);
 
-    while(true) {
+    while (true) {
         TCPSocket *p_client;
         uint32_t page_buff_count = 0;
         uint32_t fw_flashed_count = 0;
@@ -123,51 +109,48 @@ void TCPFwUpdateModule::_task() {
             ThisThread::sleep_for(5s);
             p_client = server.accept(&nsapi_status);
             debug("[TCPFwUpdateModule::_task] server.accept rc: %d\n",
-                nsapi_status);
-        } while(nsapi_status != NSAPI_ERROR_OK);
+                  nsapi_status);
+        } while (nsapi_status != NSAPI_ERROR_OK);
 
-        /* Get connected client information */
         SocketAddress client_addr;
         nsapi_status = p_client->getpeername(&client_addr);
-        if(nsapi_status == NSAPI_ERROR_OK) {
-            debug("[TCPCtrlIntfModule::_task] client_addr.get_ip_address: "
-                  "%s\n", client_addr.get_ip_address());
-            debug("[TCPCtrlIntfModule::_task] client_addr.get_port: %u\n",
+        if (nsapi_status == NSAPI_ERROR_OK) {
+            debug("[TCPFwUpdateModule::_task] client_addr.get_ip_address: %s\n",
+                  client_addr.get_ip_address());
+            debug("[TCPFwUpdateModule::_task] client_addr.get_port: %u\n",
                   client_addr.get_port());
         } else {
-            debug("[TCPCtrlIntfModule::_task] p_client->getpeername rc: %d\n",
+            debug("[TCPFwUpdateModule::_task] p_client->getpeername rc: %d\n",
                   nsapi_status);
         }
 
-        /* Not blocking from now on */
         p_client->set_timeout(_timeout);
 
-        while(true) {
+        while (true) {
             nsapi_size_or_error_t count;
-            /* '+ 1' is accounting for the string terminator */
             char buff[_max_cmd_len + 1];
             char *tok = NULL, *saveptr = NULL;
             bool reset_req = false;
 
             memset(buff, 0, sizeof(buff));
 
-            /* Reads chars from TCP socket */
+            /* Reads command line from TCP socket */
             uint8_t len = 0;
-            while(true) {
+            while (true) {
                 char c;
 
                 count = p_client->recv(&c, 1);
-                if(count <= 0) {
+                if (count <= 0) {
                     debug("[TCPFwUpdateModule::_task] p_client->recv rc: %d\n",
-                        count);
+                          count);
                     goto nsapi_error;
                 }
                 assert(count == 1);
 
-                if(c == _terminator) {
+                if (c == _terminator) {
                     debug("[TCPFwUpdateModule::_task] recv buff: %s\n", buff);
                     break;
-                } else if(len == _max_cmd_len) {
+                } else if (len == _max_cmd_len) {
                     continue;
                 } else {
                     buff[len++] = c;
@@ -175,61 +158,48 @@ void TCPFwUpdateModule::_task() {
             }
 
             /* Processes command */
-            switch(fw_upd_state) {
+            switch (fw_upd_state) {
                 case IDLE:
                     tok = strtok_r(buff, " ", &saveptr);
 
-                    /* @UPD ... */
-                    if(strcmp(tok, "@UPD") == 0) {
-                        /* ... <FW TYPE> ... */
+                    /* @UPD <FW_TYPE> <BIN_SIZE> <CHECKSUM> <MAJOR> <MINOR> <PATCH> */
+                    if (tok != NULL && strcmp(tok, "@UPD") == 0) {
                         tok = strtok_r(NULL, " ", &saveptr);
-                        fw_info.fw_type = atoi(tok);
+                        fw_info.fw_type = (tok != NULL) ? atoi(tok) : 0;
 
-                        /* ... <BIN SIZE> ... */
                         tok = strtok_r(NULL, " ", &saveptr);
-                        fw_info.size = atoi(tok);
+                        fw_info.size = (tok != NULL) ? strtoul(tok, NULL, 10) : 0;
 
-                        /* ... <CHECKSUM> ... */
                         tok = strtok_r(NULL, " ", &saveptr);
-                        fw_info.checksum = atoi(tok);
+                        fw_info.checksum = (tok != NULL) ? strtoul(tok, NULL, 10) : 0;
 
-                        /* ... <MAJOR> ... */
                         tok = strtok_r(NULL, " ", &saveptr);
-                        fw_info.version[0] = atoi(tok);
+                        fw_info.version[0] = (tok != NULL) ? atoi(tok) : 0;
 
-                        /* ... <MINOR> <PATCH> */
                         tok = strtok_r(NULL, " ", &saveptr);
-                        fw_info.version[1] = atoi(tok);
-                        fw_info.version[2] = atoi(saveptr);
+                        fw_info.version[1] = (tok != NULL) ? atoi(tok) : 0;
+                        fw_info.version[2] = (saveptr != NULL) ? atoi(saveptr) : 0;
 
-                        if((fw_info.fw_type == FW_UPDATE_APP ||
-                            fw_info.fw_type == FW_UPDATE_BOOT) &&
+                        /* MCuboot updates the application only via the 
+                        secondary slot */
+                        if (fw_info.fw_type == FW_UPDATE_APP &&
                             fw_info.size > 0 && fw_info.size <= _max_img_size) {
                             debug("[TCPFwUpdateModule::_task] "
-                                "fw_info.{version,fw_type,size,checksum}:\n"
-                                "%u.%u%.u, %u, %lu, %lu\n", fw_info.version[0],
-                                fw_info.version[1], fw_info.version[2],
-                                fw_info.fw_type, fw_info.size, fw_info.checksum);
+                                  "fw_info.{version,fw_type,size,checksum}: "
+                                  "%u.%u.%u, %u, %lu, %lu\n",
+                                  fw_info.version[0], fw_info.version[1],
+                                  fw_info.version[2], fw_info.fw_type,
+                                  fw_info.size, fw_info.checksum);
 
-                            for(const uint32_t *p = p_fw_update_flash_start;
-                                p <= p_fw_update_flash_end; p++) {
-                                if(*p != 0xFFFFFFFF) {
-                                    int status;
-                                    uint32_t base_addr;
+                            /* Deletes all secondary slots (including the 
+                            removal of old trailers) */
+                            int status = _p_bd->erase(0, _p_bd->size());
+                            debug("[TCPFwUpdateModule::_task] secondary slot "
+                                  "erase rc: %d\n", status);
+                            assert(status == 0);
 
-                                    base_addr =
-                                        get_flash_sector_base_addr((uint32_t)p);
-                                    status = _p_flash_iap->erase(base_addr,
-                                        _p_flash_iap->get_sector_size(
-                                            (uint32_t)p));
-                                    assert(status == 0);
-
-                                    debug("[TCPFwUpdateModule::_task] "
-                                        "flash sector at 0x%08lX erased\n",
-                                        base_addr);
-                                }
-                            }
-
+                            memset(_p_page_buff, 0xFF, _prog_size);
+                            page_buff_count = 0;
                             fw_flashed_count = 0;
                             fw_upd_state = RECEIVE_BIN;
                             strncpy(buff, "ACK", _max_cmd_len);
@@ -239,142 +209,97 @@ void TCPFwUpdateModule::_task() {
                     } else {
                         strncpy(buff, "NACK", _max_cmd_len);
                     }
-
                     break;
+
                 case RECEIVE_BIN:
                     tok = strtok_r(buff, " ", &saveptr);
 
-                    /* @BIN <CHUNK SIZE> */
-                    if(strcmp(tok, "@BIN") == 0) {
-                        uint16_t chunk_size;
-
+                    /* @BIN <CHUNK_SIZE> */
+                    if (tok != NULL && strcmp(tok, "@BIN") == 0) {
                         tok = strtok_r(NULL, " ", &saveptr);
+                        uint16_t chunk_size = (tok != NULL) ? atoi(tok) : 0;
 
-                        chunk_size = atoi(tok);
-                        if(chunk_size > 0) {
-                            if(fw_flashed_count + chunk_size > fw_info.size) {
+                        if (chunk_size > 0) {
+                            if (fw_flashed_count + chunk_size > fw_info.size) {
                                 fw_upd_state = IDLE;
                                 strncpy(buff, "NALL", _max_cmd_len);
                             } else {
                                 uint16_t chunk_remain_count = chunk_size;
-                                while(chunk_remain_count > 0) {
+                                while (chunk_remain_count > 0) {
                                     uint16_t chunk_read_count;
 
-                                    debug("[TCPFwUpdateModule::_task] "
-                                        "chunk_remain_count: %u (total: %u)\n",
-                                        chunk_remain_count, chunk_size);
-
-                                    /* Do the remaining bytes of chunk fit page
-                                    buff? */
-                                    if(chunk_remain_count <=
-                                        (_page_size - page_buff_count)) {
+                                    if (chunk_remain_count <=
+                                        (_prog_size - page_buff_count)) {
                                         chunk_read_count = chunk_remain_count;
                                     } else {
                                         chunk_read_count =
-                                            _page_size - page_buff_count;
+                                            _prog_size - page_buff_count;
                                     }
 
                                     count = p_client->recv(
                                         &_p_page_buff[page_buff_count],
                                         chunk_read_count);
-                                    if(count <= 0) {
+                                    if (count <= 0) {
                                         debug("[TCPFwUpdateModule::_task] "
-                                            "p_client->recv rc: %d\n", count);
+                                              "p_client->recv rc: %d\n", count);
                                         goto nsapi_error;
                                     }
 
                                     page_buff_count += count;
                                     chunk_remain_count -= count;
 
-                                    if(fw_flashed_count + page_buff_count ==
+                                    if (fw_flashed_count + page_buff_count ==
                                         fw_info.size ||
-                                        page_buff_count == _page_size) {
-                                        int status;
-                                        uint32_t page_addr;
-
-                                        page_addr =
-                                            (uint32_t)p_fw_update_flash_start +
-                                            fw_flashed_count;
-                                        status =_p_flash_iap->program(
-                                            _p_page_buff, page_addr,
-                                            _page_size);
+                                        page_buff_count == _prog_size) {
+                                        /* Offset relative to the start of the
+                                        secondary slot */
+                                        int status = _p_bd->program(
+                                            _p_page_buff, fw_flashed_count,
+                                            _prog_size);
                                         debug("[TCPFwUpdateModule::_task] "
-                                            "page flashed at 0x%08lX\n",
-                                            page_addr);
+                                              "block flashed at offset 0x%08lX (rc=%d)\n",
+                                              fw_flashed_count, status);
                                         assert(status == 0);
 
                                         fw_flashed_count += page_buff_count;
-                                        debug("[TCPFwUpdateModule::_task] "
-                                            "fw_flashed_count: %lu\n",
-                                            fw_flashed_count);
-
-                                        memset(_p_page_buff, 0, _page_size);
+                                        memset(_p_page_buff, 0xFF, _prog_size);
                                         page_buff_count = 0;
                                     }
-
                                 }
                                 strncpy(buff, "ACK", _max_cmd_len);
                             }
-
                         } else {
                             strncpy(buff, "NALL", _max_cmd_len);
                         }
+
                     /* @STP */
-                    } else if(strcmp(tok, "@STP") == 0) {
+                    } else if (tok != NULL && strcmp(tok, "@STP") == 0) {
                         fw_upd_state = IDLE;
                         strncpy(buff, "ACK", _max_cmd_len);
+
                     /* @VAL */
-                    } else if(strcmp(tok, "@VAL") == 0) {
-                        uint32_t fw_flashed_checksum;
-
-                        fw_flashed_checksum = compute_checksum(
-                            (uint8_t *)p_fw_update_flash_start,
-                            fw_flashed_count);
+                    } else if (tok != NULL && strcmp(tok, "@VAL") == 0) {
+                        uint32_t fw_flashed_checksum = compute_bd_checksum(
+                            _p_bd, fw_flashed_count, _p_page_buff, _prog_size);
                         debug("[TCPFwUpdateModule::_task] "
-                            "fw_flashed_checksum: %lu\n", fw_flashed_checksum);
+                              "fw_flashed_checksum: %lu\n", fw_flashed_checksum);
 
-                        if(fw_flashed_count == fw_info.size &&
-                           fw_flashed_checksum == fw_info.checksum) {
-                            fw_info.magic = 0xAAAAAAAA;
+                        memset(_p_page_buff, 0xFF, _prog_size);
+                        page_buff_count = 0;
+
+                        if (fw_flashed_count == fw_info.size &&
+                            fw_flashed_checksum == fw_info.checksum) {
+                            /* Mark secondary slot as peding swap on next boot */
+                            int boot_rc = boot_set_pending(0);
                             debug("[TCPFwUpdateModule::_task] "
-                                "fw_info.{version,fw_type,magic,size,checksum}:"
-                                "\n%u.%u.%u, %u, 0x%08lX, %lu, %lu\n",
-                                fw_info.version[0], fw_info.version[1],
-                                fw_info.version[2], fw_info.fw_type,
-                                fw_info.magic, fw_info.size, fw_info.checksum);
+                                  "boot_set_pending rc: %d\n", boot_rc);
 
-                            /* TODO: Flash header */
-                            int status;
-                            uint32_t page_addr;
-
-                            /* The fw_info_t header occupies the last
-                               FW_INFO_SIZE bytes of the last page
-                            */
-                            memcpy(&_p_page_buff[_page_size - FW_INFO_SIZE],
-                                &fw_info, sizeof(fw_info));
-                            page_addr =
-                                (uint32_t)p_fw_update_flash_end + 1 -
-                                _page_size;
-                            _p_flash_iap->program(_p_page_buff, page_addr,
-                                _page_size);
-                            debug("[TCPFwUpdateModule::_task] "
-                                "page flashed at 0x%08lX (header page)\n",
-                                page_addr);
-                            assert(status == 0);
-
-                            debug("[TCPFwUpdateModule::_task] "
-                                "p_fw_info.{version,fw_type,magic,size,"
-                                "checksum}:\n%u.%u.%u, %u, 0x%08lX, %lu, %lu\n",
-                                p_fw_info->version[0], p_fw_info->version[1],
-                                p_fw_info->version[2], p_fw_info->fw_type,
-                                p_fw_info->magic, p_fw_info->size,
-                                p_fw_info->checksum);
-
-                            memset(_p_page_buff, 0, _page_size);
-                            page_buff_count = 0;
-
-                            reset_req = true;
-                            strncpy(buff, "ACK", _max_cmd_len);
+                            if (boot_rc == 0) {
+                                reset_req = true;
+                                strncpy(buff, "ACK", _max_cmd_len);
+                            } else {
+                                strncpy(buff, "NACK", _max_cmd_len);
+                            }
                         } else {
                             strncpy(buff, "NACK", _max_cmd_len);
                         }
@@ -383,36 +308,33 @@ void TCPFwUpdateModule::_task() {
                     } else {
                         strncpy(buff, "NACK", _max_cmd_len);
                     }
-
                     break;
             }
 
-            /* Writes the response to TCP socket */
+            /* Writes response to TCP socket */
             count = p_client->send(buff, strlen(buff));
-            if(count < 0) {
-                debug("[TCPFwUpdateModule::_task] p_client->recv rc: %d\n",
-                    count);
+            if (count < 0) {
+                debug("[TCPFwUpdateModule::_task] p_client->send rc: %d\n", count);
                 goto nsapi_error;
             }
             debug("[TCPFwUpdateModule::_task] send buff: %s\n", buff);
 
             count = p_client->send(&_terminator, 1);
-            if(count < 0) {
-                debug("[TCPFwUpdateModule::_task] p_client->recv rc: %d\n",
-                    count);
+            if (count < 0) {
+                debug("[TCPFwUpdateModule::_task] p_client->send rc: %d\n", count);
                 goto nsapi_error;
             }
 
-            if(reset_req == true) {
+            if (reset_req) {
                 debug("[TCPFwUpdateModule::_task] Resetting target\n");
                 ThisThread::sleep_for(TIME_UNTIL_RESET_FW_UPDATE);
                 system_reset();
             }
         }
+
 nsapi_error:
         nsapi_status = p_client->close();
-        debug("[TCPFwUpdateModule::_task] p_client->close rc: %d\n",
-            nsapi_status);
+        debug("[TCPFwUpdateModule::_task] p_client->close rc: %d\n", nsapi_status);
         assert(nsapi_status == NSAPI_ERROR_OK);
 
         fw_upd_state = IDLE;
